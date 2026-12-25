@@ -31,8 +31,8 @@ const TABLE = (() => {
     pts.push([s0 - t * Math.cos(alpha), CUSHION_D]);
     return pts;
   }
-  const CJ = jaw(CORNER_C, CORNER_RJ, CORNER_A, 6);
-  const SJ = jaw(SIDE_C, SIDE_RJ, SIDE_A, 8);
+  const CJ = jaw(CORNER_C, CORNER_RJ, CORNER_A, 12);
+  const SJ = jaw(SIDE_C, SIDE_RJ, SIDE_A, 14);
 
   // 一条库边 = 袋角A(反向) + 直线 + 袋角B；每点带鼻线坐标与对应库背坐标
   function buildCushion(ja, fa, jb, fb) {

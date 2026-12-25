@@ -15,12 +15,16 @@ const Phys = {
   MU_SLIDE: 0.2,        // 球-台呢滑动摩擦系数
   MU_ROLL: 0.0105,      // 滚动阻力系数
   SPIN_DECAY: 11,       // 竖直轴侧旋的角减速度 rad/s²
-  E_BALL: 0.95,         // 球-球恢复系数
+  E_BALL: 0.96,         // 球-球恢复系数
   E_CUSHION: 0.86,      // 库边恢复系数（Han 模型内，等效法向约 0.75）
   MU_CUSHION: 0.2,      // 球-库边摩擦系数
-  MAX_V: 8800,          // 满力杆速 mm/s（约 32 km/h，大力开球）
+  MAX_V: 10800,         // 满力球速 mm/s（约 39 km/h，职业级开球）
+  E_BED: 0.5,           // 球砸到石板台面的恢复系数（跳球 / 落地）
   MAX_TIP: 0.5,         // 最大击球点偏移（× 球半径，再偏就滑杆）
   DT: 1 / 1000,         // 物理子步长
+  // 力度 0-1 → 球速：中小力度近似线性、便于控制，最后一段才爆发
+  speedOf(p) { return this.MAX_V * (0.8 * p + 0.2 * p * p * p * p); },
+  powerOf(v) { let a = 0, b = 1; for (let i = 0; i < 22; i++) { const m = (a + b) / 2; if (this.speedOf(m) < v) a = m; else b = m; } return a; },
 };
 
 class Ball {
@@ -42,7 +46,7 @@ class Ball {
   }
   get speed() { return Math.hypot(this.vx, this.vy); }
   get moving() {
-    return !this.potted && (this.vx !== 0 || this.vy !== 0 || this.wx !== 0 || this.wy !== 0);
+    return !this.potted && (this.z > 0 || this.vz !== 0 || this.vx !== 0 || this.vy !== 0 || this.wx !== 0 || this.wy !== 0);
   }
 }
 
@@ -50,12 +54,14 @@ class PhysicsWorld {
   constructor() {
     this.balls = [];
     this.events = this.freshEvents();
-    this.onSound = null;   // (type, intensity) 回调
+    this.onSound = null;   // (type, intensity, x, y) 回调
+    this.acc = 0;          // 固定步长积累器：画面帧率不影响球路
   }
 
   freshEvents() {
     return { firstHit: null, potted: [], cuePotted: false,
-             railAfterContact: false, anyRail: false, cueOffTable: false };
+             railAfterContact: false, anyRail: false, cueOffTable: false,
+             ballOff: [], cueRailsBefore: 0, objRails: {}, jumped: false, combo: false };
   }
 
   reset() { this.events = this.freshEvents(); }
@@ -67,29 +73,62 @@ class PhysicsWorld {
 
   /* ---------- 击球 ----------
    * power 0-1；spinA 横向击点 [-1,1]（从杆后看，右为正）；spinB 纵向 [-1,1]（上为正）
+   * elev 抬杆角（弧度）：带塞抬杆 → 旋转轴倾斜 → 弧线球；向下扎得够重 → 球弹起（跳球）
    * 杆头冲量作用在偏离球心的点上 → ω = 5/(2R²) · (r × v) */
-  strike(ball, angle, power, spinA, spinB) {
+  strike(ball, angle, power, spinA, spinB, elev = 0) {
     let a = spinA * Phys.MAX_TIP, b = spinB * Phys.MAX_TIP;   // 偏移量（× R）
     const off = Math.hypot(a, b);
     if (off > Phys.MAX_TIP) { a *= Phys.MAX_TIP / off; b *= Phys.MAX_TIP / off; }
     // 偏心击球有一部分能量变成旋转，球速略降
-    const speed = Math.max(0.03, power) * Phys.MAX_V / (1 + 0.6 * (a * a + b * b));
+    const speed = Phys.speedOf(Math.max(0.03, power)) / (1 + 0.6 * (a * a + b * b));
     // 加塞造成的出杆偏移（squirt）：右塞球向左偏
     const ang = angle + a * 0.045;
     const dx = Math.cos(ang), dy = Math.sin(ang);
-    ball.vx = dx * speed;
-    ball.vy = dy * speed;
+    const ce = Math.cos(elev), se = Math.sin(elev);
+    ball.vx = dx * speed * ce;
+    ball.vy = dy * speed * ce;
     const k = 2.5 * speed / TABLE.R;
-    ball.wx = -dy * k * b;     // 高杆=前旋，低杆=后旋
-    ball.wy = dx * k * b;
-    ball.wz = k * a;           // 侧旋（加塞）
+    ball.wx = -dy * k * b + k * a * se * dx;     // 高杆=前旋，低杆=后旋；抬杆时侧旋分出一部分绕行进轴
+    ball.wy = dx * k * b + k * a * se * dy;
+    ball.wz = k * a * ce;                        // 侧旋（加塞）
+    const up = Phys.E_BED * 1.35 * speed * se;   // 被台面顶起的速度
+    ball.vz = up > 260 ? up : 0;
     this.reset();
+    this.acc = 0;
   }
 
   /* ---------- 主步进：一帧内跑若干物理子步 ---------- */
   update(frameDt) {
-    const steps = Math.max(1, Math.round(frameDt / Phys.DT));
-    for (let s = 0; s < steps; s++) this.substep(Phys.DT);
+    this.acc += frameDt;
+    while (this.acc >= Phys.DT) { this.acc -= Phys.DT; this.substep(Phys.DT); }
+  }
+
+  /* ---------- 存档 / 推演 ---------- */
+  save() {
+    return { ev: this.events, acc: this.acc, b: this.balls.map(b => [b, b.x, b.y, b.z, b.vx, b.vy, b.vz, b.wx, b.wy, b.wz, b.potted, b.falling, b.sink, b.sinkPocket, b.qx, b.qy, b.qz, b.qw]) };
+  }
+  load(s) {
+    this.events = s.ev; this.acc = s.acc; this.balls = s.b.map(a => a[0]);
+    for (const a of s.b) { const b = a[0]; [, b.x, b.y, b.z, b.vx, b.vy, b.vz, b.wx, b.wy, b.wz, b.potted, b.falling, b.sink, b.sinkPocket, b.qx, b.qy, b.qz, b.qw] = a; }
+  }
+  /* 在当前台面上推演一杆，结束后完全复原。
+   * onEnd(world, events) 在复原之前调用（可读取停球后的局面），返回值作为结果；
+   * trace(world, t) 每 traceEvery 步调用一次 */
+  simulate(shot, { dt = 1 / 400, maxT = 14, trace = null, traceEvery = 8, onEnd = null } = {}) {
+    const st = this.save(), snd = this.onSound;
+    this.onSound = null;
+    this.strike(this.cue, shot.angle, shot.power, shot.spinA || 0, shot.spinB || 0, shot.elev || 0);
+    const n = Math.ceil(maxT / dt);
+    let i = 0;
+    for (; i < n; i++) {
+      this.substep(dt);
+      if (trace && i % traceEvery === 0) trace(this, i * dt);
+      if ((i & 7) === 0 && !this.anyMoving) break;
+    }
+    const ev = this.events;
+    const out = onEnd ? onEnd(this, ev) : ev;
+    this.load(st); this.onSound = snd;
+    return out;
   }
 
   substep(dt) {
@@ -116,6 +155,7 @@ class PhysicsWorld {
   /* ---------- 球在台呢上的运动 ---------- */
   stepBallMotion(b, dt) {
     const R = TABLE.R, g = Phys.G;
+    if (b.z > 0 || b.vz > 0) { this.stepAir(b, dt); return; }
     // 接触点相对台面的滑动速度 u = v + ω × (-R ẑ) = (vx - R·ωy, vy + R·ωx)
     let ux = b.vx - R * b.wy;
     let uy = b.vy + R * b.wx;
@@ -167,6 +207,40 @@ class PhysicsWorld {
     this.integrateSpin(b, dt);
   }
 
+  /* ---------- 腾空：只受重力；落台时按库仑摩擦给一次冲量 ---------- */
+  stepAir(b, dt) {
+    const R = TABLE.R;
+    b.vz -= Phys.G * dt;
+    b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt;
+    this.integrateSpin(b, dt);
+    if (b.id === 0 && b.z > R) this.events.jumped = true;
+    const m = R * 0.4, outside = b.x < -m || b.x > TABLE.W + m || b.y < -m || b.y > TABLE.H + m;
+    if (outside && b.z <= TABLE.RAIL_TOP) {        // 落在木边上：视为飞出台面
+      let nearPocket = false;
+      for (const p of TABLE.pockets) if (Math.hypot(b.x - p.x, b.y - p.y) < p.r) nearPocket = true;
+      if (!nearPocket) { this.ballOffTable(b); return; }
+    }
+    if (b.z <= 0) {
+      const w = -b.vz;
+      b.z = 0;
+      const ux = b.vx - R * b.wy, uy = b.vy + R * b.wx, u = Math.hypot(ux, uy);
+      if (u > 1) {
+        const J = Math.min(Phys.MU_SLIDE * (1 + Phys.E_BED) * w, u / 3.5), fx = -J * ux / u, fy = -J * uy / u, k = 2.5 / R;
+        b.vx += fx; b.vy += fy; b.wx += k * fy; b.wy -= k * fx;
+      }
+      b.vz = w * Phys.E_BED > 110 ? w * Phys.E_BED : 0;
+      if (this.onSound && w > 200) this.onSound('bed', Math.min(1, w / 2600), b.x, b.y);
+    }
+  }
+
+  ballOffTable(b) {
+    b.potted = true; b.sink = 1; b.falling = false; b.z = 0;
+    b.vx = b.vy = b.vz = b.wx = b.wy = b.wz = 0;
+    if (b.id === 0) { this.events.cueOffTable = true; this.events.cuePotted = true; }
+    else this.events.ballOff.push(b.id);
+    if (this.onSound) this.onSound('floor', 0.8, b.x, b.y);
+  }
+
   // 姿态四元数积分：q̇ = ½·Ω⊗q（Ω 为世界系角速度）
   integrateSpin(b, dt) {
     const h = 0.5 * dt, wx = b.wx, wy = b.wy, wz = b.wz;
@@ -185,6 +259,7 @@ class PhysicsWorld {
     let dx = c.x - a.x, dy = c.y - a.y;
     const d2 = dx * dx + dy * dy;
     if (d2 >= D * D || d2 === 0) return;
+    if (a.z > 0 || c.z > 0) { this.collideAir(a, c, dx, dy, d2); return; }
     const rvx = c.vx - a.vx, rvy = c.vy - a.vy;
     const dv = dx * rvx + dy * rvy;
     if (dv >= 0) {
@@ -237,17 +312,40 @@ class PhysicsWorld {
     a.x += a.vx * tau; a.y += a.vy * tau;
     c.x += c.vx * tau; c.y += c.vy * tau;
 
-    if (this.events.firstHit === null) {
-      if (a.id === 0) this.events.firstHit = c.id;
-      else if (c.id === 0) this.events.firstHit = a.id;
-    }
-    if (this.onSound && vn < -15) this.onSound('ball', Math.min(1, Math.abs(vn) / 4200));
+    this.noteContact(a, c);
+    if (this.onSound && vn < -15) this.onSound('ball', Math.min(1, Math.abs(vn) / 4200), a.x, a.y);
+  }
+
+  noteContact(a, c) {
+    const ev = this.events;
+    if (ev.firstHit === null) {
+      if (a.id === 0) ev.firstHit = c.id;
+      else if (c.id === 0) ev.firstHit = a.id;
+    } else if (a.id !== 0 && c.id !== 0) ev.combo = true;
+  }
+
+  // 至少一颗球腾空时的三维碰撞（法向冲量，台面吸收向下的分量）
+  collideAir(a, c, dx, dy, dxy2) {
+    const D = 2 * TABLE.R, dz = c.z - a.z, d2 = dxy2 + dz * dz;
+    if (d2 >= D * D || d2 === 0) return;
+    const d = Math.sqrt(d2), nx = dx / d, ny = dy / d, nz = dz / d, ov = (D - d) / 2;
+    a.x -= nx * ov; a.y -= ny * ov; c.x += nx * ov; c.y += ny * ov;
+    a.z = Math.max(0, a.z - nz * ov); c.z = Math.max(0, c.z + nz * ov);
+    const vn = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny + (c.vz - a.vz) * nz;
+    if (vn >= 0) return;
+    const J = -(1 + Phys.E_BALL) * vn / 2;
+    a.vx -= J * nx; a.vy -= J * ny; a.vz -= J * nz;
+    c.vx += J * nx; c.vy += J * ny; c.vz += J * nz;
+    for (const b of [a, c]) if (b.z <= 0 && b.vz < 0) b.vz = 0;
+    this.noteContact(a, c);
+    if (this.onSound && vn < -15) this.onSound('ball', Math.min(1, -vn / 4200), a.x, a.y);
   }
 
   /* ---------- 库边碰撞（Han 2005） ---------- */
   collideRails(b) {
     const R = TABLE.R;
     if (b.x > R && b.x < TABLE.W - R && b.y > R && b.y < TABLE.H - R) return;
+    if (b.z > TABLE.RAIL_TOP - 8) return;            // 从库边上方飞过
     for (const s of TABLE.rails) {
       const ex = s.bx - s.ax, ey = s.by - s.ay;
       let t = ((b.x - s.ax) * ex + (b.y - s.ay) * ey) / (ex * ex + ey * ey);
@@ -260,10 +358,14 @@ class PhysicsWorld {
       const vIn = -(b.vx * nx + b.vy * ny);        // 朝库边的速度
       if (vIn <= 0) continue;
       this.cushionResponse(b, -nx, -ny, vIn);
+      if (b.z > 14) b.vz += vIn * 0.18;              // 球偏高时蹭着鼻线被往上带
+      if (b.potted) continue;
       if (vIn > 25) {
         this.events.anyRail = true;
         if (this.events.firstHit !== null) this.events.railAfterContact = true;
-        if (this.onSound) this.onSound('cushion', Math.min(1, vIn / 3800));
+        else if (b.id === 0) this.events.cueRailsBefore++;
+        if (b.id !== 0) this.events.objRails[b.id] = (this.events.objRails[b.id] || 0) + 1;
+        if (this.onSound) this.onSound('cushion', Math.min(1, vIn / 3800), b.x, b.y);
       }
     }
   }
@@ -313,6 +415,7 @@ class PhysicsWorld {
 
   /* ---------- 落袋 ---------- */
   checkPockets(b) {
+    if (b.z > 18) return;
     for (let i = 0; i < TABLE.pockets.length; i++) {
       const p = TABLE.pockets[i];
       const dx = b.x - p.x, dy = b.y - p.y;
@@ -324,7 +427,7 @@ class PhysicsWorld {
         b.vz = 0;
         if (b.id === 0) this.events.cuePotted = true;
         else this.events.potted.push(b.id);
-        if (this.onSound) this.onSound('pocket', 0.5 + Math.min(0.5, b.speed / 5000));
+        if (this.onSound) this.onSound('pocket', 0.35 + Math.min(0.65, b.speed / 4200), b.x, b.y);
         return;
       }
     }
@@ -365,7 +468,7 @@ class PhysicsWorld {
         if (vn > 0) {
           b.vx -= 1.25 * vn * nx; b.vy -= 1.25 * vn * ny;
           b.vx *= 0.8; b.vy *= 0.8;
-          if (this.onSound && vn > 300) this.onSound('cushion', Math.min(1, vn / 3000));
+          if (this.onSound && vn > 300) this.onSound('leather', Math.min(1, vn / 3000), b.x, b.y);
         }
       }
     }
@@ -393,12 +496,8 @@ class PhysicsWorld {
     // 兜底：万一穿出台面
     const R = TABLE.R, m = 110;
     if (b.x < -m || b.x > TABLE.W + m || b.y < -m || b.y > TABLE.H + m) {
-      if (b.id === 0) {
-        this.events.cueOffTable = true;
-        this.events.cuePotted = true;
-        b.potted = true; b.sink = 1; b.falling = false;
-        b.vx = b.vy = b.wx = b.wy = b.wz = 0;
-      } else {
+      if (b.id === 0 || b.z > 0) this.ballOffTable(b);
+      else {
         b.x = Math.max(R, Math.min(TABLE.W - R, b.x));
         b.y = Math.max(R, Math.min(TABLE.H - R, b.y));
         b.vx *= -0.3; b.vy *= -0.3;
@@ -422,6 +521,24 @@ class PhysicsWorld {
     cue.potted = false; cue.falling = false; cue.sink = 0; cue.sinkPocket = null;
     cue.x = x; cue.y = y; cue.z = 0;
     cue.vx = cue.vy = cue.vz = cue.wx = cue.wy = cue.wz = 0;
+  }
+
+  /* 自定义摆球（关卡 / 残局）：cue [x,y]，balls [[id,x,y],…] */
+  setupLayout(cue, balls) {
+    this.balls = [new Ball(0, cue[0], cue[1])];
+    for (const [id, x, y] of balls) this.balls.push(new Ball(id, x, y));
+    this.reset(); this.acc = 0;
+  }
+
+  /* 飞出台面的目标球放回置球点（被占则沿纵线往后找） */
+  spotBall(id) {
+    const b = this.balls.find(o => o.id === id); if (!b) return;
+    for (let i = 0; i < 90; i++) {
+      const x = TABLE.FOOT_X + (i % 2 ? -1 : 1) * Math.ceil(i / 2) * TABLE.R;
+      if (x > TABLE.W - TABLE.R * 2 || !this.canPlace(x, TABLE.H / 2, id)) continue;
+      b.potted = b.falling = false; b.sink = 0; b.sinkPocket = null; b.x = x; b.y = TABLE.H / 2; b.z = 0;
+      b.vx = b.vy = b.vz = b.wx = b.wy = b.wz = 0; return;
+    }
   }
 
   canPlace(x, y, ignoreId = 0) {

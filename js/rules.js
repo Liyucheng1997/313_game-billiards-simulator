@@ -4,10 +4,10 @@
  * ============================================================ */
 
 class EightBallGame {
-  constructor(world, mode) {
+  constructor(world, mode, starter = 0) {
     this.world = world;
     this.mode = mode;               // 'ai' | 'pvp' | 'free'
-    this.current = 0;               // 当前玩家 0/1
+    this.current = starter;         // 当前玩家 0/1
     this.groups = [null, null];     // 'solid' | 'stripe' | null（未定）
     this.breakShot = true;          // 是否开球
     this.ballInHand = mode !== 'free'; // 开球前白球可摆（限开球线后）
@@ -55,7 +55,9 @@ class EightBallGame {
   /* ---------- 一杆结束后的裁决 ----------
    * 返回 { msg, foul, switchTurn, gameOver } */
   judge(ev) {
+    const off = ev.ballOff || [];
     if (this.mode === 'free') {
+      off.forEach(id => this.world.spotBall(id));
       // 练习模式：白球落袋放回，其他无规则
       if (ev.cuePotted) {
         this.placeCueSafe();
@@ -72,7 +74,7 @@ class EightBallGame {
     const opp = 1 - me;
     const wasBreak = this.breakShot;
     this.breakShot = false;
-    const potted8 = ev.potted.includes(8);
+    const potted8 = ev.potted.includes(8) || off.includes(8);
     let foul = false;
     let foulWhy = '';
 
@@ -93,8 +95,11 @@ class EightBallGame {
     }
     if (ev.cuePotted) {
       foul = true;
-      foulWhy = ev.cueOffTable ? '白球跳出台面' : '白球落袋';
+      foulWhy = ev.cueOffTable ? '白球飞出台面' : '白球落袋';
+    } else if (off.length) {
+      foul = true; foulWhy = `${off.join('、')} 号球飞出台面`;
     }
+    if (!wasBreak || !potted8) off.forEach(id => { if (id !== 8) this.world.spotBall(id); });
     // 无进球且碰库不足（宽松版：击中后须有球碰库或有球进袋）
     if (!foul && !wasBreak && ev.potted.length === 0 && !ev.railAfterContact) {
       foul = true; foulWhy = '击球后无球碰库';

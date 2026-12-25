@@ -1,17 +1,17 @@
 /* ============================================================
  * ai.js — AI 对手
- * 决策流程：
- *   1. 枚举（合法目标球 × 袋口）的所有候选进攻线路
- *   2. 检查白球→假想球、目标球→袋口两段路径是否被阻挡
- *   3. 按切角、距离、袋口类型评分，选最优
- *   4. 按难度加入瞄准角度噪声与力度噪声
- *   5. 无进攻线路时执行安全球（轻推本方球）
+ *   1. 几何枚举（目标球 × 袋口）线路，按切角 / 距离 / 风险粗排
+ *   2. 把靠前的线路配上不同力度和高低杆，用真实物理引擎推演，
+ *      看球进没进、白球停在哪、下一杆好不好打（走位意识），选期望最高的
+ *   3. 没有进攻线路时推演防守和解球：先保证合法，再把白球留在对手难打的地方
+ *   4. 出杆时按难度加入瞄准 / 力度误差
+ * plan() 是生成器：每推演一杆就让出一次，主循环按帧分片执行，不卡画面
  * ============================================================ */
 
 const AI_LEVELS = [
-  { name: '新手', angleErr: 0.030, powerErr: 0.20, maxCut: 62, thinkMs: [900, 1600] },
-  { name: '进阶', angleErr: 0.011, powerErr: 0.10, maxCut: 74, thinkMs: [800, 1400] },
-  { name: '大师', angleErr: 0.0035, powerErr: 0.05, maxCut: 82, thinkMs: [700, 1200] },
+  { name: '新手', angleErr: 0.0170, powerErr: 0.16, maxCut: 60, thinkMs: [800, 1400], lines: 2, variants: 1 },
+  { name: '进阶', angleErr: 0.0052, powerErr: 0.08, maxCut: 72, thinkMs: [800, 1300], lines: 4, variants: 2 },
+  { name: '大师', angleErr: 0.0013, powerErr: 0.03, maxCut: 80, thinkMs: [700, 1100], lines: 6, variants: 5 },
 ];
 
 class BilliardAI {
@@ -109,8 +109,7 @@ class BilliardAI {
         const need = Math.sqrt(2 * Phys.MU_ROLL * Phys.G * (pdist + 250));
         const vGhost = need / Math.max(0.25, cosCut);        // 切角损耗补偿
         const vCue = Math.sqrt(vGhost * vGhost + 2 * Phys.MU_SLIDE * Phys.G * 0.25 * cdist);
-        let power = Math.min(1, (vCue * 1.35) / Phys.MAX_V + 0.06);
-        power = Math.max(0.18, power);
+        const power = Math.max(0.14, Phys.powerOf(vCue * 1.35 + 420));
         shots.push({
           angle: Math.atan2(cuy, cux),
           power, score, cutDeg, target: tid, pocket: pi,
@@ -120,25 +119,6 @@ class BilliardAI {
     }
     shots.sort((a, b) => b.score - a.score);
     return shots;
-  }
-
-  /* 安全球：把白球轻打向最近的本方球，尽量贴库 */
-  safetyShot(cueX, cueY) {
-    const targets = this.game.legalTargets(this.game.current);
-    let best = null, bestD = Infinity;
-    for (const tid of targets) {
-      const ball = this.world.balls.find(b => b.id === tid && !b.potted);
-      if (!ball) continue;
-      const d = Math.hypot(ball.x - cueX, ball.y - cueY);
-      const blocked = this.pathBlocked(cueX, cueY, ball.x, ball.y, [0, tid]);
-      const dd = d + (blocked ? 5000 : 0);
-      if (dd < bestD) { bestD = dd; best = ball; }
-    }
-    if (!best) return { angle: Math.random() * Math.PI * 2, power: 0.5 };
-    const ang = Math.atan2(best.y - cueY, best.x - cueX);
-    // 接近满击（保证目标球能碰库，避免“无球碰库”犯规），略带角度
-    const thin = (Math.random() < 0.5 ? 1 : -1) * 0.03;
-    return { angle: ang + thin, power: 0.42 + Math.random() * 0.12 };
   }
 
   /* 开球 */
@@ -165,32 +145,87 @@ class BilliardAI {
     return best;
   }
 
-  /* 决策一杆，返回 {angle, power, spinA, spinB, desc} */
-  decide() {
-    const cue = this.world.cue;
-    if (this.game.breakShot) {
-      const s = this.breakShot(cue);
-      return { ...s, desc: '开球' };
-    }
-    const shots = this.findShots(cue.x, cue.y);
-    let shot, desc;
-    if (shots.length) {
-      // 高手在前几个近似方案中选最优，新手可能选到次优
-      const pickIdx = this.cfg.angleErr > 0.02 && shots.length > 1 && Math.random() < 0.3 ? 1 : 0;
-      const s = shots[pickIdx];
-      shot = { angle: s.angle, power: s.power, spinA: 0, spinB: 0 };
-      // 走位意识：直球（近距）用低杆防止白球跟进洗袋
-      if (s.cutDeg < 22) shot.spinB = s.cutDeg < 10 ? -0.4 : -0.25;
-      desc = `瞄准 ${s.target} 号球`;
-    } else {
-      shot = { ...this.safetyShot(cue.x, cue.y), spinA: 0, spinB: 0 };
-      desc = '防守';
-    }
-    // 难度噪声
-    shot.angle += gauss() * this.cfg.angleErr;
-    shot.power = Math.max(0.12, Math.min(1, shot.power * (1 + gauss() * this.cfg.powerErr)));
-    return { ...shot, desc };
+  /* 推演一杆并打分 */
+  evaluate(shot) {
+    const g = this.game, me = g.current, legal = g.legalTargets(me);
+    return this.world.simulate(shot, { onEnd: (w, ev) => {
+      if (ev.firstHit === null || !legal.includes(ev.firstHit)) return -900;
+      let s = 0;
+      const own = ev.potted.filter(id => legal.includes(id)), eight = ev.potted.includes(8);
+      if (eight && !legal.includes(8)) return -6000;
+      if (ev.cuePotted) return eight ? -6000 : -850;
+      if (eight) return 6000;
+      if (ev.ballOff.length) return -800;
+      if (!own.length) {
+        if (!ev.potted.length && !ev.railAfterContact) return -700;
+        // 没进球：看给对手留下多好的机会
+        g.current = 1 - me;
+        const opp = this.findShots(w.cue.x, w.cue.y);
+        g.current = me;
+        return -(opp.length ? 120 + Math.max(0, opp[0].score) * 0.35 : 0);
+      }
+      s += 900 + own.length * 40;
+      // 走位：停球后下一杆的最佳线路评分
+      const next = this.findShots(w.cue.x, w.cue.y);
+      s += next.length ? Math.max(-100, next[0].score) * 0.55 + Math.min(3, next.length) * 15 : -260;
+      const c = w.cue, edge = Math.min(c.x, TABLE.W - c.x, c.y, TABLE.H - c.y);
+      if (edge < TABLE.R * 1.5) s -= 60;                // 贴库不好发力
+      return s;
+    } });
   }
+
+  /* 决策一杆（生成器）。结果 {angle, power, spinA, spinB, elev, desc} */
+  *plan() {
+    const cue = this.world.cue, C = this.cfg;
+    if (this.game.breakShot) return { ...this.breakShot(cue), desc: '开球' };
+    const shots = this.findShots(cue.x, cue.y).slice(0, C.lines);
+    let best = null, bestS = -Infinity;
+    const V = [[1, 0], [1.25, -0.35], [1.35, 0.45], [1.7, -0.6], [0.85, 0.15]].slice(0, C.variants);
+    for (const s of shots) {
+      for (const [pk, sb] of V) {
+        // 投掷效应会让几何瞄准略偏：在附近试几个微调角，取能进球的那段的中点
+        const base = { power: Math.min(0.9, s.power * pk), spinA: 0, spinB: s.cutDeg < 12 && sb === 0 ? -0.2 : sb };
+        const step = Math.min(0.006, 9 / s.cueDist) * 0.5, ok = [];
+        for (const k of C.variants > 1 ? [0, -1, 1, -2, 2] : [0]) {
+          const v = this.evaluate({ ...base, angle: s.angle + k * step });
+          yield;
+          if (v > 600) ok.push([k, v]);
+          else if (v > bestS) { bestS = v; best = { ...base, angle: s.angle + k * step, target: s.target, pot: false }; }
+          if (k === 1 && ok.length === 3) break;
+        }
+        if (ok.length) {
+          const mid = ok.reduce((q, o) => q + o[0], 0) / ok.length, val = ok.reduce((q, o) => q + o[1], 0) / ok.length;
+          const sc = val - (3 - Math.min(3, ok.length)) * (C.angleErr > 0.003 ? 90 : 40);     // 容错越小越冒险
+          if (sc > bestS) { bestS = sc; best = { ...base, angle: s.angle + mid * step, target: s.target, pot: true }; }
+        }
+      }
+    }
+    if (best && best.pot) return this.finish(best, `瞄准 ${best.target} 号球`);
+
+    // 防守 / 解球：朝各目标球附近和一圈方向撒点推演
+    const legal = this.game.legalTargets(this.game.current), cand = [];
+    for (const id of legal) {
+      const b = this.world.balls.find(o => o.id === id); const a = Math.atan2(b.y - cue.y, b.x - cue.x), d = Math.hypot(b.x - cue.x, b.y - cue.y);
+      for (const f of [-0.8, -0.4, 0.05, 0.4, 0.8]) cand.push(a + Math.asin(Math.min(0.99, 2 * TABLE.R * f / d)));
+    }
+    const ring = C.angleErr > 0.01 ? 24 : 72;
+    for (let i = 0; i < ring; i++) cand.push(i / ring * Math.PI * 2 + 0.011);
+    for (const angle of cand) for (const power of C.angleErr > 0.01 ? [0.34] : [0.22, 0.38]) {
+      const sh = { angle, power, spinA: 0, spinB: 0 }, v = this.evaluate(sh);
+      yield;
+      if (v > bestS) { bestS = v; best = sh; }
+    }
+    const kick = !legal.some(id => { const b = this.world.balls.find(o => o.id === id); return !this.pathBlocked(cue.x, cue.y, b.x, b.y, [0, id]); });
+    return this.finish(best || { angle: Math.random() * 6.28, power: 0.4, spinA: 0, spinB: 0 }, bestS > 600 ? '冒险一搏' : kick ? '解球' : '防守');
+  }
+
+  finish(s, desc) {
+    return { angle: s.angle + gauss() * this.cfg.angleErr, power: Math.max(0.08, Math.min(1, s.power * (1 + gauss() * this.cfg.powerErr))),
+             spinA: s.spinA, spinB: s.spinB, elev: 0, desc };
+  }
+
+  /* 一次性算完（测试用） */
+  decide() { const it = this.plan(); let r; do { r = it.next(); } while (!r.done); return r.value; }
 
   thinkTime() {
     const [a, b] = this.cfg.thinkMs;
